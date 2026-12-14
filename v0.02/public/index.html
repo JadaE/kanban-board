@@ -280,7 +280,7 @@ const ServerStore=(function(){
     hasData=true;persist();emit();setStatus(status);flush();
   }
   async function req(method,url,body){
-    const r=await fetch(url,{method,credentials:'same-origin',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,cache:'no-store'});
+    const r=await fetch(url,{method,credentials:'same-origin',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined,cache:method==='GET'&&url==='api/board'?'no-cache':'no-store'});
     if(r.status===401){if(location.pathname!=='/login'){const next=(location.pathname||'/')+location.search;location.assign('/login?next='+encodeURIComponent(next.charAt(0)==='/'?next:'/'));}throw new Error('unauthorized');}
     let j=null;try{j=await r.json();}catch(_){}
     return {status:r.status,ok:r.ok,json:j};
@@ -315,8 +315,8 @@ const ServerStore=(function(){
     }finally{flushing=false;}
   }
   /* Server copy + our not-yet-sent edits layered on top. */
-  function loadBoard(b,doEmit){
-    if(Number.isFinite(b.serverTime)){skew=b.serverTime-Date.now();try{localStorage.setItem(SKEY,String(skew));}catch(_){}}
+  function loadBoard(b,doEmit,skipSkew){
+    if(!skipSkew&&Number.isFinite(b.serverTime)){skew=b.serverTime-Date.now();try{localStorage.setItem(SKEY,String(skew));}catch(_){}}
     const m=new Map(b.cards.map(c=>[c.id,norm(c)]));
     let mm={tagColors:b.tagColors||{},updatedAt:b.metaUpdatedAt||0};
     for(const op of outbox){
@@ -328,7 +328,7 @@ const ServerStore=(function(){
     cards=m;meta=mm;hasData=true;persist();if(doEmit!==false)emit();
     if(b.fresh&&!m.size&&!outbox.length&&typeof api.onFresh==='function'){const s=api.onFresh();if(s)replaceAll(s,true);}
   }
-  async function refetch(){const r=await req('GET','api/board');if(r.ok&&r.json&&Array.isArray(r.json.cards))loadBoard(r.json);}
+  async function refetch(){const r=await req('GET','api/board');if(r.ok&&r.json&&Array.isArray(r.json.cards))loadBoard(r.json,true,true);}
   function connect(){
     clearTimeout(reconnT);
     if(es){try{es.close();}catch(_){}}

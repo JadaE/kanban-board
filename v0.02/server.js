@@ -2,7 +2,7 @@
 /* Kanban Board v0.02 server: zero npm dependencies, Node 18+.
    The Raspberry Pi runs this and is the single source of truth.
    - Serves ./public (the board page)
-   - JSON API: GET /api/board, PUT /api/card/:id, DELETE /api/card/:id, PUT /api/board, PUT /api/meta
+   - JSON API: GET /api/board (gzip + ETag/304), PUT /api/card/:id, DELETE /api/card/:id, PUT /api/board, PUT /api/meta
    - GET /api/events: Server-Sent Events (live updates + heartbeat pings)
    - GET /healthz
    - GET/POST /login: sets an HttpOnly cookie so the browser (and SSE) can authenticate
@@ -19,6 +19,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const VERSION = '0.02';
 const SCHEMA = 3;
@@ -367,6 +368,58 @@ function readBody(req) {
 }
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json',
   '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8' };
+/* ---------- compression + ETag ---------- */
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg', '.txt']);
+const GZIP_MIN_BYTES = 1024;
+const BOOT_ID = crypto.randomBytes(4).toString('hex');
+const gzipCache = new Map(); // etag -> gzipped Buffer (static files only, small)
+
+function acceptsGzip(req) {
+  const h = req.headers['accept-encoding'];
+  if (typeof h !== 'string') return false;
+  return h.split(',').some(part => {
+    const [name, ...params] = part.trim().toLowerCase().split(';');
+    if (name !== 'gzip' && name !== '*') return false;
+    const q = params.map(x => x.trim()).find(x => x.startsWith('q='));
+    return !q || Number(q.slice(2)) > 0;
+  });
+}
+
+/* True when the request's If-None-Match matches (weak comparison). */
+function etagMatches(req, etag) {
+  const h = req.headers['if-none-match'];
+  if (typeof h !== 'string' || !h) return false;
+  if (h.trim() === '*') return true;
+  const strip = v => v.trim().replace(/^W\//, '');
+  return h.split(',').some(v => strip(v) === strip(etag));
+}
+
+function gzipBuffer(buf) {
+  return new Promise((resolve, reject) => zlib.gzip(buf, { level: 5 }, (err, out) => err ? reject(err) : resolve(out)));
+}
+
+/* Sends a buffer with an ETag: 304 when the client already has it, gzip when it asks for it. */
+async function sendTagged(req, res, headers, buf, etag, cacheKey) {
+  const h = Object.assign({ ETag: etag, Vary: 'Accept-Encoding' }, headers);
+  if (etagMatches(req, etag)) {
+    res.writeHead(304, h);
+    return res.end();
+  }
+  let body = buf;
+  if (buf.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    let gz = cacheKey ? gzipCache.get(cacheKey) : null;
+    if (!gz) {
+      gz = await gzipBuffer(buf);
+      if (cacheKey) { if (gzipCache.size >= 32) gzipCache.clear(); gzipCache.set(cacheKey, gz); }
+    }
+    body = gz;
+    h['Content-Encoding'] = 'gzip';
+  }
+  h['Content-Length'] = body.length;
+  res.writeHead(200, h);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
 function serveStatic(req, res, pathname) {
   let rel;
   try { rel = decodeURIComponent(pathname); } catch (_) { return send(res, 400, { error: 'bad path' }); }
@@ -375,11 +428,21 @@ function serveStatic(req, res, pathname) {
   if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) return send(res, 403, { error: 'forbidden' });
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) return send(res, 404, { error: 'not found' });
-    const headers = { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Content-Length': st.size,
+    const ext = path.extname(file).toLowerCase();
+    const headers = { 'Content-Type': TYPES[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
     if (pathname === '/' || pathname === '/index.html' || pathname.endsWith('.html')) {
       headers['Set-Cookie'] = loginCookie(expectedToken, !!(req.socket && req.socket.encrypted));
     }
+    if (COMPRESSIBLE.has(ext) && st.size <= 2 * 1024 * 1024) {
+      const etag = 'W/"' + st.size.toString(16) + '-' + Math.round(st.mtimeMs).toString(16) + '"';
+      if (etagMatches(req, etag)) return sendTagged(req, res, headers, Buffer.alloc(0), etag).catch(() => res.destroy());
+      return fsp.readFile(file).then(buf => sendTagged(req, res, headers, buf, etag, file + '|' + etag))
+        .catch(() => { if (!res.headersSent) send(res, 404, { error: 'not found' }); else res.destroy(); });
+    }
+    headers['Content-Length'] = st.size;
+    headers.ETag = 'W/"' + st.size.toString(16) + '-' + Math.round(st.mtimeMs).toString(16) + '"';
+    if (etagMatches(req, headers.ETag)) { delete headers['Content-Length']; res.writeHead(304, headers); return res.end(); }
     res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     fs.createReadStream(file).pipe(res);
@@ -506,7 +569,10 @@ async function handle(req, res) {
     return;
   }
 
-  if (p === '/api/board' && m === 'GET') return send(res, 200, Object.assign({ serverTime: Date.now() }, board));
+  if (p === '/api/board' && m === 'GET') {
+    const buf = Buffer.from(JSON.stringify(Object.assign({ serverTime: Date.now() }, board)), 'utf8');
+    return sendTagged(req, res, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' }, buf, 'W/"' + BOOT_ID + '-' + board.rev + '"');
+  }
 
   if (p === '/api/board' && m === 'PUT') {
     const body = await readBody(req);
