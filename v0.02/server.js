@@ -2,13 +2,13 @@
 /* Kanban Board v0.02 server: zero npm dependencies, Node 18+.
    The Raspberry Pi runs this and is the single source of truth.
    - Serves ./public (the board page)
-   - JSON API: GET /api/board, PUT /api/card/:id, DELETE /api/card/:id, PUT /api/board, PUT /api/meta
+   - JSON API: GET /api/board (gzip + ETag/304), PUT /api/card/:id, DELETE /api/card/:id, PUT /api/board, PUT /api/meta
    - GET /api/events: Server-Sent Events (live updates + heartbeat pings)
    - GET /healthz
    - GET/POST /login: sets an HttpOnly cookie so the browser (and SSE) can authenticate
    Conflicts are settled per card: the newest updatedAt wins. Deletes are tombstones.
    Config (env): PORT=8080 HOST=127.0.0.1 DATA_DIR=./data BACKUPS=30 BACKUP_MIN_INTERVAL_S=300
-                 TOMBSTONE_DAYS=60 PING_S=15
+                 TOMBSTONE_DAYS=60 PING_S=15 PERSIST_DEBOUNCE_MS=1000
                  AUTH_TOKEN (required; KANBAN_TOKEN is accepted as another name)
    Every route except /login requires the token via Authorization: Bearer or the
    kanban_token cookie. The process refuses to listen if that token is unset.
@@ -16,8 +16,10 @@
 'use strict';
 const http = require('http');
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const VERSION = '0.02';
 const SCHEMA = 3;
@@ -38,6 +40,7 @@ const BACKUPS = Math.max(0, parseInt(process.env.BACKUPS || '30', 10));
 const BACKUP_MIN_INTERVAL = Math.max(0, parseInt(process.env.BACKUP_MIN_INTERVAL_S || '300', 10)) * 1000;
 const TOMBSTONE_MS = Math.max(1, parseFloat(process.env.TOMBSTONE_DAYS || '60')) * 864e5;
 const PING_MS = Math.max(1, parseFloat(process.env.PING_S || '15')) * 1000;
+const PERSIST_DEBOUNCE_MS = Math.max(0, parseInt(process.env.PERSIST_DEBOUNCE_MS || '1000', 10));
 const MAX_BODY = 5 * 1024 * 1024;
 const BOARD_FILE = path.join(DATA_DIR, 'board.json');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
@@ -240,14 +243,54 @@ function backup(force) {
   for (const f of all.slice(0, Math.max(0, all.length - BACKUPS))) { try { fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch (_) {} }
 }
 
-/* Atomic write: temp file + fsync + rename, so a power cut never leaves half a file. */
+/* Atomic write: temp file + fsync + rename, so a power cut never leaves half a file.
+   Writes are coalesced: persist() only marks the board dirty and a timer writes it once
+   after PERSIST_DEBOUNCE_MS, so a burst of edits costs one write instead of many (kinder
+   to the Pi's SD card). The file I/O is async so it never blocks SSE pings or requests.
+   persist(true) (board import) writes right away. flushPersist() is awaited on shutdown. */
+let dirty = false;
+let persistTimer = null;
+let persistChain = Promise.resolve();
+const persistStats = { writes: 0, lastMs: 0, bytes: 0 };
+
 function persist(forceBackup) {
-  backup(forceBackup);
+  dirty = true;
+  if (forceBackup) { forceBackupNext = true; return void flushPersist(); }
+  if (persistTimer || PERSIST_DEBOUNCE_MS <= 0) { if (PERSIST_DEBOUNCE_MS <= 0) flushPersist(); return; }
+  persistTimer = setTimeout(() => { persistTimer = null; flushPersist(); }, PERSIST_DEBOUNCE_MS);
+}
+let forceBackupNext = false;
+
+async function writeBoardFile() {
+  const started = Date.now();
+  const text = JSON.stringify(board);
   const tmp = BOARD_FILE + '.tmp-' + process.pid;
-  const fd = fs.openSync(tmp, 'w');
-  try { fs.writeSync(fd, JSON.stringify(board)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(tmp, BOARD_FILE);
-  try { const dfd = fs.openSync(DATA_DIR, 'r'); fs.fsyncSync(dfd); fs.closeSync(dfd); } catch (_) {}
+  const fh = await fsp.open(tmp, 'w');
+  try { await fh.writeFile(text); await fh.sync(); } finally { await fh.close(); }
+  await fsp.rename(tmp, BOARD_FILE);
+  try { const dh = await fsp.open(DATA_DIR, 'r'); try { await dh.sync(); } finally { await dh.close(); } } catch (_) {}
+  persistStats.writes++;
+  persistStats.bytes = Buffer.byteLength(text);
+  persistStats.lastMs = Date.now() - started;
+}
+
+/* Writes the latest board if anything changed. Writes never overlap; callers can await it. */
+function flushPersist() {
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+  persistChain = persistChain.then(async () => {
+    if (!dirty || !board) return;
+    dirty = false;
+    const force = forceBackupNext;
+    forceBackupNext = false;
+    try {
+      backup(force);
+      await writeBoardFile();
+    } catch (e) {
+      dirty = true;
+      log('persist failed', e.message);
+    }
+  });
+  return persistChain;
 }
 
 function pruneTombstones() {
@@ -325,6 +368,58 @@ function readBody(req) {
 }
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json',
   '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8' };
+/* ---------- compression + ETag ---------- */
+const COMPRESSIBLE = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg', '.txt']);
+const GZIP_MIN_BYTES = 1024;
+const BOOT_ID = crypto.randomBytes(4).toString('hex');
+const gzipCache = new Map(); // etag -> gzipped Buffer (static files only, small)
+
+function acceptsGzip(req) {
+  const h = req.headers['accept-encoding'];
+  if (typeof h !== 'string') return false;
+  return h.split(',').some(part => {
+    const [name, ...params] = part.trim().toLowerCase().split(';');
+    if (name !== 'gzip' && name !== '*') return false;
+    const q = params.map(x => x.trim()).find(x => x.startsWith('q='));
+    return !q || Number(q.slice(2)) > 0;
+  });
+}
+
+/* True when the request's If-None-Match matches (weak comparison). */
+function etagMatches(req, etag) {
+  const h = req.headers['if-none-match'];
+  if (typeof h !== 'string' || !h) return false;
+  if (h.trim() === '*') return true;
+  const strip = v => v.trim().replace(/^W\//, '');
+  return h.split(',').some(v => strip(v) === strip(etag));
+}
+
+function gzipBuffer(buf) {
+  return new Promise((resolve, reject) => zlib.gzip(buf, { level: 5 }, (err, out) => err ? reject(err) : resolve(out)));
+}
+
+/* Sends a buffer with an ETag: 304 when the client already has it, gzip when it asks for it. */
+async function sendTagged(req, res, headers, buf, etag, cacheKey) {
+  const h = Object.assign({ ETag: etag, Vary: 'Accept-Encoding' }, headers);
+  if (etagMatches(req, etag)) {
+    res.writeHead(304, h);
+    return res.end();
+  }
+  let body = buf;
+  if (buf.length >= GZIP_MIN_BYTES && acceptsGzip(req)) {
+    let gz = cacheKey ? gzipCache.get(cacheKey) : null;
+    if (!gz) {
+      gz = await gzipBuffer(buf);
+      if (cacheKey) { if (gzipCache.size >= 32) gzipCache.clear(); gzipCache.set(cacheKey, gz); }
+    }
+    body = gz;
+    h['Content-Encoding'] = 'gzip';
+  }
+  h['Content-Length'] = body.length;
+  res.writeHead(200, h);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
 function serveStatic(req, res, pathname) {
   let rel;
   try { rel = decodeURIComponent(pathname); } catch (_) { return send(res, 400, { error: 'bad path' }); }
@@ -333,11 +428,21 @@ function serveStatic(req, res, pathname) {
   if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) return send(res, 403, { error: 'forbidden' });
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) return send(res, 404, { error: 'not found' });
-    const headers = { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Content-Length': st.size,
+    const ext = path.extname(file).toLowerCase();
+    const headers = { 'Content-Type': TYPES[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
     if (pathname === '/' || pathname === '/index.html' || pathname.endsWith('.html')) {
       headers['Set-Cookie'] = loginCookie(expectedToken, !!(req.socket && req.socket.encrypted));
     }
+    if (COMPRESSIBLE.has(ext) && st.size <= 2 * 1024 * 1024) {
+      const etag = 'W/"' + st.size.toString(16) + '-' + Math.round(st.mtimeMs).toString(16) + '"';
+      if (etagMatches(req, etag)) return sendTagged(req, res, headers, Buffer.alloc(0), etag).catch(() => res.destroy());
+      return fsp.readFile(file).then(buf => sendTagged(req, res, headers, buf, etag, file + '|' + etag))
+        .catch(() => { if (!res.headersSent) send(res, 404, { error: 'not found' }); else res.destroy(); });
+    }
+    headers['Content-Length'] = st.size;
+    headers.ETag = 'W/"' + st.size.toString(16) + '-' + Math.round(st.mtimeMs).toString(16) + '"';
+    if (etagMatches(req, headers.ETag)) { delete headers['Content-Length']; res.writeHead(304, headers); return res.end(); }
     res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     fs.createReadStream(file).pipe(res);
@@ -452,7 +557,7 @@ async function handle(req, res) {
     return unauthorized(req, res);
   }
 
-  if (p === '/healthz') return send(res, 200, { ok: true, version: VERSION, rev: board.rev, cards: board.cards.filter(c => !c.deleted).length, clients: clients.size, uptimeS: Math.round(process.uptime()), serverTime: Date.now() });
+  if (p === '/healthz') return send(res, 200, { ok: true, version: VERSION, rev: board.rev, cards: board.cards.filter(c => !c.deleted).length, clients: clients.size, uptimeS: Math.round(process.uptime()), serverTime: Date.now(), persistWrites: persistStats.writes, lastPersistMs: persistStats.lastMs, boardBytes: persistStats.bytes });
 
   if (p === '/api/events' && m === 'GET') {
     req.socket.setTimeout(0); req.socket.setKeepAlive(true);
@@ -464,7 +569,10 @@ async function handle(req, res) {
     return;
   }
 
-  if (p === '/api/board' && m === 'GET') return send(res, 200, Object.assign({ serverTime: Date.now() }, board));
+  if (p === '/api/board' && m === 'GET') {
+    const buf = Buffer.from(JSON.stringify(Object.assign({ serverTime: Date.now() }, board)), 'utf8');
+    return sendTagged(req, res, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' }, buf, 'W/"' + BOOT_ID + '-' + board.rev + '"');
+  }
 
   if (p === '/api/board' && m === 'PUT') {
     const body = await readBody(req);
@@ -552,11 +660,16 @@ function main() {
   });
   server.requestTimeout = 0; // SSE streams stay open indefinitely
   server.listen(PORT, HOST, () => log(`Kanban Board v${VERSION} on http://${HOST}:${PORT}  data: ${BOARD_FILE}`));
+  let shuttingDown = false;
   function shutdown(sig) {
+    if (shuttingDown) return;
+    shuttingDown = true;
     log('Got', sig, '- shutting down');
     for (const res of clients) { try { res.end(); } catch (_) {} }
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1500).unref();
+    // Save any edits still waiting for the debounce timer before exiting.
+    const hard = setTimeout(() => process.exit(1), 5000);
+    hard.unref();
+    flushPersist().then(() => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); });
   }
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
