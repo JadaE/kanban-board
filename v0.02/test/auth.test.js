@@ -646,7 +646,7 @@ function countToken(text, secret) {
     assert(!JSON.stringify(example).includes(TOKEN), 'example config contained the test token');
     const ignore = fs.readFileSync(path.join(ROOT, '..', '.gitignore'), 'utf8');
     assert(ignore.includes('config.local.json'), 'config.local.json is not gitignored');
-    const page = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+    const page = ['index.html', 'app.js'].map(f => fs.readFileSync(path.join(ROOT, 'public', f), 'utf8')).join(String.fromCharCode(10)); // client code lives in app.js
     assert(page.includes("credentials:'same-origin'"), 'fetch does not send the cookie');
     assert(page.includes('login?next='), 'expired session does not keep the TV path');
     const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');

@@ -15,11 +15,12 @@ Requires Node 18+. The server listens on `127.0.0.1` unless `HOST` is set, and i
 ```bash
 npm install                 # playwright-core (repo root)
 cd v0.02 && node test/sync.test.js   # needs Google Chrome at /usr/bin/google-chrome (CHROME=... to override)
+cd v0.02 && node test/auth.test.js && node test/persist.test.js && node test/compress.test.js && node test/client.test.js
 ```
 
 
 ## People
-The two-person picker uses generic labels, `Person A` (`persona`) and `Person B` (`personb`). To use real names, edit the `OWNERS` / `PEOPLE` tables and the two picker buttons in `v0.02/public/index.html`. An existing board exported with other owner keys needs its `owner` / `lastEditedBy` values renamed to `persona` / `personb` before import.
+The two-person picker uses generic labels, `Person A` (`persona`) and `Person B` (`personb`). To use real names, edit the `OWNERS` / `PEOPLE` tables in `v0.02/public/app.js` and the two picker buttons in `v0.02/public/index.html`. An existing board exported with other owner keys needs its `owner` / `lastEditedBy` values renamed to `persona` / `personb` before import.
 
 ## Not included
 - Board data (`board.json` and its rolling backups, kept by the server outside the repo) and any exported board `.json` files.

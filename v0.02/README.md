@@ -15,6 +15,13 @@
 - **Backups.** Export/Import still work. Import now replaces the shared board for everyone. The Pi also keeps its own rolling backups (the last 30 versions, at most one every 5 minutes).
 - **If two people change the same card while offline**, the most recent change wins. **A deleted card stays deleted**, even if an old offline edit to it arrives later.
 
+## Faster saves and loads
+
+- **Saves are grouped.** The server writes the board file about once a second (`PERSIST_DEBOUNCE_MS`, default 1000; 0 writes on every edit) instead of on every edit. Pending edits are saved when the server stops (SIGTERM or SIGINT). A power cut can lose up to about a second of edits; the phone or TV keeps its own queue and re-sends them.
+- **Smaller loads.** `/api/board` and the page files are gzipped and use an ETag, so unchanged loads answer 304.
+- **Card moves.** Each card has a visible Move button. With a card focused: M opens the move menu, [ and ] move it left or right, Alt+Up/Down reorders it.
+- The page is now `public/index.html` + `public/style.css` + `public/app.js`.
+
 ## Try it on a computer
 
 You need Node.js 18 or newer. The server refuses to start until a shared token is set.
@@ -92,6 +99,9 @@ v0.02/
   pi/kiosk.sh            starts and minds Chromium   pi/watchdog.sh    restarts a stuck server
   test/sync.test.js      two-device tests against a local server (node test/sync.test.js)
   test/auth.test.js      token, login cookie, fail-closed startup, and bind-address checks
+  test/persist.test.js   grouped saves and save-on-shutdown
+  test/compress.test.js  gzip, ETag/304 and auth on the page and API
+  test/client.test.js    split page files, live card patching, keyboard moves (needs Chrome)
   test/memory.test.js    Pi 3 memory check (test/run-memory-capped.sh runs it under a 450 MB cap)
   screenshots/           phone, desktop and 1080p TV screenshots
 ```
