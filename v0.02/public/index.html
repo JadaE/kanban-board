@@ -220,7 +220,7 @@ const LocalStore=(function(){
 
 const ServerStore=(function(){
   const CKEY='kanban-v2-cache',OKEY='kanban-v2-outbox',TKEY='kanban-v2-theme',SKEY='kanban-v2-skew';
-  const subs=new Set(),statusSubs=new Set();
+  const subs=new Set(),statusSubs=new Set(),cardSubs=new Set();
   const rj=(k,d)=>{try{const v=localStorage.getItem(k);return v?JSON.parse(v):d;}catch(_){return d;}};
   const wj=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch(_){}};
   const clone=o=>JSON.parse(JSON.stringify(o));
@@ -235,7 +235,7 @@ const ServerStore=(function(){
   let theme=localStorage.getItem(TKEY)||((window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');
   if(QS.get('theme'))theme=QS.get('theme');
   let status='connecting',es=null,lastMsg=0,downSince=Date.now(),wasLiveOnce=false,flushing=false,retryT=null,reconnT=null,fails=0;
-  const api={kind:'server',now,theme:()=>theme,onFresh:null,who:null,normCard:null};
+  const api={onCard(fn){cardSubs.add(fn);return()=>cardSubs.delete(fn);},kind:'server',now,theme:()=>theme,onFresh:null,who:null,normCard:null};
   const norm=c=>{if(!c||c.deleted||typeof api.normCard!=='function')return c;try{return api.normCard(c)||c;}catch(_){return c;}};
 
   function view(){return {schema:SCHEMA,cards:[...cards.values()].filter(c=>!c.deleted).map(clone),tagColors:clone(meta.tagColors||{}),theme};}
@@ -253,7 +253,7 @@ const ServerStore=(function(){
     card=norm(card);const cur=cards.get(card.id);
     if(cur&&cur.updatedAt>card.updatedAt)return false;
     if(cur&&stable(cur)===stable(card))return false;
-    cards.set(card.id,card);if(emitNow!==false){persist();emit();}return true;
+    cards.set(card.id,card);if(emitNow!==false){persist();if(cardSubs.size)cardSubs.forEach(f=>{try{f(card);}catch(e){console.warn(e);}});else emit();}return true;
   }
   function load(){return hasData?view():null;}
   function save(data){
@@ -448,28 +448,85 @@ function allTags(){const s=new Set();state.cards.forEach(c=>c.tags.forEach(t=>s.
 
 /* ---------- render ---------- */
 function colCards(col){return state.cards.filter(c=>c.column===col).sort((a,b)=>a.order-b.order||a.createdAt-b.createdAt);}
-function render(){
-  // Live updates can redraw at any moment: keep whatever is being typed in a quick-add box.
-  const ae=document.activeElement,qf=ae&&ae.closest&&ae.closest('[data-quick]');
+/* Where the user is: scroll positions and what has focus, so a redraw does not move them. */
+function captureUI(){
+  const ae=document.activeElement;let focus=null;
+  if(ae&&ae!==document.body&&ae.closest){
+    const q=ae.closest('[data-quick]');
+    if(q)focus={sel:'[data-quick="'+q.dataset.quick+'"] input',start:ae.selectionStart};
+    else if(ae.matches('.menu-btn')&&ae.dataset.menu)focus={sel:'.menu-btn[data-menu="'+ae.dataset.menu+'"]'};
+    else if(ae.matches('.card')&&ae.dataset.id)focus={sel:'.card[data-id="'+ae.dataset.id+'"]'};
+    else if(ae.id&&!ae.closest('dialog'))focus={sel:'#'+ae.id};
+  }
   const typed={};document.querySelectorAll('[data-quick] input').forEach(i=>{if(i.value)typed[i.closest('[data-quick]').dataset.quick]=i.value;});
-  const focusCol=qf?qf.dataset.quick:null,selStart=qf?ae.selectionStart:0;
-  document.documentElement.dataset.theme=state.theme;
-  $('#themeBtn').textContent=state.theme==='dark'?'☀️':'🌙';
+  return {x:window.scrollX,y:window.scrollY,bx:$('#board').scrollLeft,focus,typed};
+}
+function restoreUI(u){
+  for(const k in u.typed){const i=document.querySelector('[data-quick="'+k+'"] input');if(i&&!i.value)i.value=u.typed[k];}
+  $('#board').scrollLeft=u.bx;window.scrollTo(u.x,u.y);
+  if(u.focus){const el=document.querySelector(u.focus.sel);
+    if(el&&el!==document.activeElement){try{el.focus({preventScroll:true});if(u.focus.start!=null)el.setSelectionRange(u.focus.start,u.focus.start);}catch(_){}}}
+}
+function drawTagFilters(){
   const tags=allTags();
   if(filter.tag&&!tags.includes(filter.tag))filter.tag='';
-  $('#tagFilter').innerHTML='<option value="">All tags</option>'+tags.map(t=>`<option ${t===filter.tag?'selected':''} value="${esc(t)}">${esc(t)}</option>`).join('');
-  $('#tagList').innerHTML=tags.map(t=>`<option value="${esc(t)}">`).join('');
+  const opts='<option value="">All tags</option>'+tags.map(t=>'<option '+(t===filter.tag?'selected':'')+' value="'+esc(t)+'">'+esc(t)+'</option>').join('');
+  const sel=$('#tagFilter');if(sel.dataset.sig!==opts){sel.innerHTML=opts;sel.dataset.sig=opts;}
+  const list=tags.map(t=>'<option value="'+esc(t)+'">').join('');
+  const dl=$('#tagList');if(dl.dataset.sig!==list){dl.innerHTML=list;dl.dataset.sig=list;}
+}
+function render(){
+  // Live updates can redraw at any moment: keep scroll, focus and what is being typed.
+  const ui=captureUI();
+  document.documentElement.dataset.theme=state.theme;
+  $('#themeBtn').textContent=state.theme==='dark'?'☀️':'🌙';
+  drawTagFilters();
   const board=$('#board');
   board.innerHTML=COLS.map(col=>{
     const all=colCards(col.id);const vis=all.filter(matches);
-    return `<section class="column" data-col="${col.id}">
-      <div class="col-head"><span class="dot" style="background:${col.color}"></span>${col.name}<span class="count">${vis.length===all.length?all.length:vis.length+'/'+all.length}</span></div>
-      <form class="quick" data-quick="${col.id}"><input class="input" placeholder="Quick add…" aria-label="Quick add to ${esc(col.name)}"><button class="btn icon" title="Add">＋</button></form>
-      <div class="cards" data-col="${col.id}">${vis.map(cardHTML).join('')||`<div class="empty">${all.length?'No matches':'Nothing here yet'}</div>`}</div>
-    </section>`;}).join('');
-  for(const k in typed){const i=document.querySelector(`[data-quick="${k}"] input`);if(i)i.value=typed[k];}
-  if(focusCol){const i=document.querySelector(`[data-quick="${focusCol}"] input`);if(i){i.focus();try{i.setSelectionRange(selStart,selStart);}catch(_){}}}
+    return '<section class="column" data-col="'+col.id+'">'+
+      '<div class="col-head"><span class="dot" style="background:'+col.color+'"></span>'+col.name+'<span class="count">'+countText(all,vis)+'</span></div>'+
+      '<form class="quick" data-quick="'+col.id+'"><input class="input" placeholder="Quick add…" aria-label="Quick add to '+esc(col.name)+'"><button class="btn icon" title="Add">＋</button></form>'+
+      '<div class="cards" data-col="'+col.id+'">'+cardsHTML(all,vis)+'</div></section>';}).join('');
+  restoreUI(ui);
   renderToday();
+}
+function countText(all,vis){return vis.length===all.length?all.length:vis.length+'/'+all.length;}
+function cardsHTML(all,vis){return vis.map(cardHTML).join('')||('<div class="empty">'+(all.length?'No matches':'Nothing here yet')+'</div>');}
+/* Redraw one column's cards and count (used when a card moves between columns). */
+function patchColumn(colId){
+  const sec=document.querySelector('.column[data-col="'+colId+'"]');if(!sec)return;
+  const all=colCards(colId);const vis=all.filter(matches);
+  const ui=captureUI();
+  sec.querySelector('.count').textContent=countText(all,vis);
+  sec.querySelector('.cards').innerHTML=cardsHTML(all,vis);
+  restoreUI(ui);
+}
+/* A card changed on another device: update only that card (or its two columns if it moved). */
+function patchCard(card){
+  card=JSON.parse(JSON.stringify(card));
+  const prev=byId(card.id),prevCol=prev?prev.column:null,prevOrder=prev?prev.order:null;
+  if(card.deleted){
+    if(!prev)return;
+    state.cards=state.cards.filter(c=>c.id!==card.id);
+    patchColumn(prevCol);
+  }else{
+    const i=state.cards.findIndex(c=>c.id===card.id);
+    if(i>=0)state.cards[i]=card;else state.cards.push(card);
+    const el=document.querySelector('.card[data-id="'+card.id+'"]');
+    if(el&&prevCol===card.column&&prevOrder===card.order&&matches(card)){
+      const tpl=document.createElement('template');tpl.innerHTML=cardHTML(card).trim();
+      const hadFocus=document.activeElement===el;
+      el.replaceWith(tpl.content.firstElementChild);
+      if(hadFocus){const n=document.querySelector('.card[data-id="'+card.id+'"]');if(n)n.focus({preventScroll:true});}
+      const all=colCards(card.column);const cnt=document.querySelector('.column[data-col="'+card.column+'"] .count');
+      if(cnt)cnt.textContent=countText(all,all.filter(matches));
+    }else{
+      if(prevCol&&prevCol!==card.column)patchColumn(prevCol);
+      patchColumn(card.column);
+    }
+  }
+  drawTagFilters();renderToday();
 }
 function cardHTML(c){
   const ds=dueStatus(c);const done=c.checklist.filter(i=>i.done).length,tot=c.checklist.length;
@@ -647,6 +704,7 @@ Store.onStatus(st=>{const el=$('#conn');el.className='conn '+st.status;
   el.title={live:'Connected to the board server. Changes sync instantly.',reconnecting:'Lost the server, trying again. Your edits are saved here and will sync.',
     offline:'Can\u2019t reach the board server. You can keep working; edits will sync when it\u2019s back.',connecting:'Connecting to the board server…',local:'Saved in this browser only'}[st.status]||'';});
 if(Store.onFresh!==undefined)Store.onFresh=()=>seed();
+if(typeof Store.onCard==='function')Store.onCard(patchCard);
 Store.who=me;
 Store.normCard=c=>{const o=c.order;const r=normalize({cards:[c]}).cards[0];if(r&&!Number.isFinite(o))r.order=1024;return r;};
 if(Store.kind==='server'){const v=Store.load();if(v){state=normalize(v);}}
