@@ -8,7 +8,7 @@
    - GET/POST /login: sets an HttpOnly cookie so the browser (and SSE) can authenticate
    Conflicts are settled per card: the newest updatedAt wins. Deletes are tombstones.
    Config (env): PORT=8080 HOST=127.0.0.1 DATA_DIR=./data BACKUPS=30 BACKUP_MIN_INTERVAL_S=300
-                 TOMBSTONE_DAYS=60 PING_S=15
+                 TOMBSTONE_DAYS=60 PING_S=15 PERSIST_DEBOUNCE_MS=1000
                  AUTH_TOKEN (required; KANBAN_TOKEN is accepted as another name)
    Every route except /login requires the token via Authorization: Bearer or the
    kanban_token cookie. The process refuses to listen if that token is unset.
@@ -16,6 +16,7 @@
 'use strict';
 const http = require('http');
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 
@@ -38,6 +39,7 @@ const BACKUPS = Math.max(0, parseInt(process.env.BACKUPS || '30', 10));
 const BACKUP_MIN_INTERVAL = Math.max(0, parseInt(process.env.BACKUP_MIN_INTERVAL_S || '300', 10)) * 1000;
 const TOMBSTONE_MS = Math.max(1, parseFloat(process.env.TOMBSTONE_DAYS || '60')) * 864e5;
 const PING_MS = Math.max(1, parseFloat(process.env.PING_S || '15')) * 1000;
+const PERSIST_DEBOUNCE_MS = Math.max(0, parseInt(process.env.PERSIST_DEBOUNCE_MS || '1000', 10));
 const MAX_BODY = 5 * 1024 * 1024;
 const BOARD_FILE = path.join(DATA_DIR, 'board.json');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
@@ -240,14 +242,54 @@ function backup(force) {
   for (const f of all.slice(0, Math.max(0, all.length - BACKUPS))) { try { fs.unlinkSync(path.join(BACKUP_DIR, f)); } catch (_) {} }
 }
 
-/* Atomic write: temp file + fsync + rename, so a power cut never leaves half a file. */
+/* Atomic write: temp file + fsync + rename, so a power cut never leaves half a file.
+   Writes are coalesced: persist() only marks the board dirty and a timer writes it once
+   after PERSIST_DEBOUNCE_MS, so a burst of edits costs one write instead of many (kinder
+   to the Pi's SD card). The file I/O is async so it never blocks SSE pings or requests.
+   persist(true) (board import) writes right away. flushPersist() is awaited on shutdown. */
+let dirty = false;
+let persistTimer = null;
+let persistChain = Promise.resolve();
+const persistStats = { writes: 0, lastMs: 0, bytes: 0 };
+
 function persist(forceBackup) {
-  backup(forceBackup);
+  dirty = true;
+  if (forceBackup) { forceBackupNext = true; return void flushPersist(); }
+  if (persistTimer || PERSIST_DEBOUNCE_MS <= 0) { if (PERSIST_DEBOUNCE_MS <= 0) flushPersist(); return; }
+  persistTimer = setTimeout(() => { persistTimer = null; flushPersist(); }, PERSIST_DEBOUNCE_MS);
+}
+let forceBackupNext = false;
+
+async function writeBoardFile() {
+  const started = Date.now();
+  const text = JSON.stringify(board);
   const tmp = BOARD_FILE + '.tmp-' + process.pid;
-  const fd = fs.openSync(tmp, 'w');
-  try { fs.writeSync(fd, JSON.stringify(board)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(tmp, BOARD_FILE);
-  try { const dfd = fs.openSync(DATA_DIR, 'r'); fs.fsyncSync(dfd); fs.closeSync(dfd); } catch (_) {}
+  const fh = await fsp.open(tmp, 'w');
+  try { await fh.writeFile(text); await fh.sync(); } finally { await fh.close(); }
+  await fsp.rename(tmp, BOARD_FILE);
+  try { const dh = await fsp.open(DATA_DIR, 'r'); try { await dh.sync(); } finally { await dh.close(); } } catch (_) {}
+  persistStats.writes++;
+  persistStats.bytes = Buffer.byteLength(text);
+  persistStats.lastMs = Date.now() - started;
+}
+
+/* Writes the latest board if anything changed. Writes never overlap; callers can await it. */
+function flushPersist() {
+  if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+  persistChain = persistChain.then(async () => {
+    if (!dirty || !board) return;
+    dirty = false;
+    const force = forceBackupNext;
+    forceBackupNext = false;
+    try {
+      backup(force);
+      await writeBoardFile();
+    } catch (e) {
+      dirty = true;
+      log('persist failed', e.message);
+    }
+  });
+  return persistChain;
 }
 
 function pruneTombstones() {
@@ -452,7 +494,7 @@ async function handle(req, res) {
     return unauthorized(req, res);
   }
 
-  if (p === '/healthz') return send(res, 200, { ok: true, version: VERSION, rev: board.rev, cards: board.cards.filter(c => !c.deleted).length, clients: clients.size, uptimeS: Math.round(process.uptime()), serverTime: Date.now() });
+  if (p === '/healthz') return send(res, 200, { ok: true, version: VERSION, rev: board.rev, cards: board.cards.filter(c => !c.deleted).length, clients: clients.size, uptimeS: Math.round(process.uptime()), serverTime: Date.now(), persistWrites: persistStats.writes, lastPersistMs: persistStats.lastMs, boardBytes: persistStats.bytes });
 
   if (p === '/api/events' && m === 'GET') {
     req.socket.setTimeout(0); req.socket.setKeepAlive(true);
@@ -552,11 +594,16 @@ function main() {
   });
   server.requestTimeout = 0; // SSE streams stay open indefinitely
   server.listen(PORT, HOST, () => log(`Kanban Board v${VERSION} on http://${HOST}:${PORT}  data: ${BOARD_FILE}`));
+  let shuttingDown = false;
   function shutdown(sig) {
+    if (shuttingDown) return;
+    shuttingDown = true;
     log('Got', sig, '- shutting down');
     for (const res of clients) { try { res.end(); } catch (_) {} }
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1500).unref();
+    // Save any edits still waiting for the debounce timer before exiting.
+    const hard = setTimeout(() => process.exit(1), 5000);
+    hard.unref();
+    flushPersist().then(() => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); });
   }
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
